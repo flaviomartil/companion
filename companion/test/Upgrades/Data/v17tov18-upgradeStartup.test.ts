@@ -249,6 +249,31 @@ describe('v17tov18 upgradeStartup', () => {
 			})
 		})
 
+		it('keeps an action it does not recognise, for the control store to repair', () => {
+			const brokenAction = { type: 'action', id: 'a2' }
+			const upgraded = upgradeControls({
+				'bank:g': { type: 'button-layered', steps: { '0': { action_sets: { down: [brokenAction] } } } },
+			})
+
+			expect(upgraded['bank:g'].steps['0'].action_sets.down).toEqual({
+				type: 'press',
+				controlEvents: true,
+				actions: [brokenAction],
+			})
+		})
+
+		it('leaves a control with a step in neither shape as it is', () => {
+			const control = {
+				type: 'button-layered',
+				steps: {
+					'0': { action_sets: { down: [action], up: [] } },
+					'1': { action_sets: { down: { type: 'press', controlEvents: true, actions: [] }, up: [action] } },
+				},
+			}
+
+			expect(upgradeControls({ 'bank:h': control })).toEqual({ 'bank:h': control })
+		})
+
 		it('leaves the controls without steps alone', () => {
 			const trigger = { type: 'trigger', options: { name: 'T' }, actions: [action] }
 			const pageUp = { type: 'pageup' }

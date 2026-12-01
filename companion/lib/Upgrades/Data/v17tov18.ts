@@ -1,5 +1,6 @@
+import z from 'zod'
+import { createV17ButtonStepSchema } from '@companion-app/shared/Model/Export/ExportV17.js'
 import { convertV17ButtonStep } from '@companion-app/shared/Model/Export/ExportV18.js'
-import { stringifyError } from '@companion-app/shared/Stringify.js'
 import type { DataStoreBase } from '../../Data/StoreBase.js'
 import type { Logger } from '../../Log/Controller.js'
 import type { DataUpgradeStep } from '../UpgradeData.js'
@@ -77,23 +78,19 @@ function migrateCloudUuid(db: DataStoreBase<any>): void {
 	db.store.prepare(`UPDATE cloud SET value = ? WHERE id = 'uuid'`).run(JSON.stringify(String(row.value)))
 }
 
-/**
- * Drop a list of set properties from the step options which isn't a list, so that the set gets the default instead
- */
-function withValidSetLists(step: any): any {
-	const options = step?.options
-	if (!options || typeof options !== 'object') return step ?? {}
+/** A control with steps, as stored. Only its steps are read */
+const StoredControlWithStepsSchema = z.looseObject({ steps: z.record(z.string(), z.unknown()) })
 
-	const { runWhileHeld, controlEventsDisabledSets, ...rest } = options
-	return {
-		...step,
-		options: {
-			...rest,
-			...(Array.isArray(runWhileHeld) ? { runWhileHeld } : {}),
-			...(Array.isArray(controlEventsDisabledSets) ? { controlEventsDisabledSets } : {}),
-		},
-	}
-}
+/** A v17 step, as stored. Its actions are left for the control store to check when it loads them */
+const StoredV17ButtonStepSchema = createV17ButtonStepSchema(z.unknown())
+
+/** A step already converted, which has objects for its press and release sets */
+const ConvertedButtonStepSchema = z.object({
+	action_sets: z.object({
+		down: z.object({ type: z.literal('press') }),
+		up: z.object({ type: z.literal('release') }),
+	}),
+})
 
 /**
  * Wrap the actions of each button action set in an object, with the properties of the set that were kept in lists on
@@ -101,29 +98,43 @@ function withValidSetLists(step: any): any {
  */
 function migrateButtonActionSets(db: DataStoreBase<any>, logger: Logger): void {
 	const controls = db.getTableView('controls')
-	for (const [controlId, control] of Object.entries<any>(controls.all())) {
-		if (!control?.steps || typeof control.steps !== 'object') continue
+	for (const [controlId, row] of Object.entries(controls.all())) {
+		const control = StoredControlWithStepsSchema.safeParse(row)
+		if (!control.success) continue
 
-		try {
-			let changed = false
-			const steps: Record<string, any> = {}
-			for (const [stepId, step] of Object.entries<any>(control.steps)) {
-				// A step already converted has an object for its press set
-				const pressSet = step?.action_sets?.down
-				if (pressSet && typeof pressSet === 'object' && !Array.isArray(pressSet)) {
-					steps[stepId] = step
-				} else {
-					steps[stepId] = convertV17ButtonStep(withValidSetLists(step))
-					changed = true
-				}
-			}
-
-			if (changed) controls.set(controlId, { ...control, steps })
-		} catch (e) {
-			// Left as it is, for the control store to repair when it is loaded
-			logger.warn(`Unable to upgrade the action sets of control ${controlId}: ${stringifyError(e)}`)
+		const steps = convertStoredSteps(control.data.steps)
+		if (steps === null) {
+			// Left as it is, for the control store to deal with when it is loaded
+			logger.warn(`Unable to upgrade the action sets of control ${controlId}`)
+		} else if (steps.changed) {
+			controls.set(controlId, { ...control.data, steps: steps.steps })
 		}
 	}
+}
+
+/**
+ * Convert each v17 step of a control
+ * @returns The steps and whether any changed, or null if a step is in neither shape
+ */
+function convertStoredSteps(
+	storedSteps: Record<string, unknown>
+): { steps: Record<string, unknown>; changed: boolean } | null {
+	let changed = false
+	const steps: Record<string, unknown> = {}
+	for (const [stepId, step] of Object.entries(storedSteps)) {
+		if (ConvertedButtonStepSchema.safeParse(step).success) {
+			steps[stepId] = step
+			continue
+		}
+
+		const v17Step = StoredV17ButtonStepSchema.safeParse(step ?? {})
+		if (!v17Step.success) return null
+
+		steps[stepId] = convertV17ButtonStep(v17Step.data)
+		changed = true
+	}
+
+	return { steps, changed }
 }
 
 export const convertDatabaseToV18: DataUpgradeStep = (logger, db): void => {

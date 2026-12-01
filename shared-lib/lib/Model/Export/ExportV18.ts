@@ -1,6 +1,14 @@
 import z from 'zod'
 import { assertNever } from '../../Util.js'
-import type { ActionSetsModel, ControlEventsActionSetId } from '../ActionModel.js'
+import type {
+	ActionStepOptions,
+	ControlEventsActionSetId,
+	DurationActionSetModel,
+	PressActionSetModel,
+	ReleaseActionSetModel,
+	RotateActionSetModel,
+	SomeActionSetModel,
+} from '../ActionModel.js'
 import { SomeButtonModelSchema, type NormalButtonSteps } from '../ButtonModel.js'
 import { CustomActionModelSchema } from '../CustomActionModel.js'
 import { CustomFeedbackModelSchema } from '../CustomFeedbackModel.js'
@@ -16,8 +24,8 @@ import {
 	ExportV17SurfaceGroupConfigSchema,
 	ExportV17SurfaceSchema,
 	ExportV17TriggerContentSchema,
-	type ExportV17ButtonStep,
 	type SomeExportV17Schema,
+	type V17ButtonStep,
 } from './ExportV17.js'
 
 // Version 18 of the export format:
@@ -46,19 +54,21 @@ function exportV18Section<TItems extends z.ZodType, TCollections extends z.ZodTy
  *   any secrets is exported this way, so it is the one whose secrets need entering again
  * - `complete`: its config and its secrets
  */
-export const ExportV18InstanceSchema = z.discriminatedUnion('exported', [
-	ExportV17InstanceSchema.pick({
-		moduleId: true,
-		label: true,
-		lastUpgradeIndex: true,
-		moduleVersionId: true,
-		updatePolicy: true,
-		sortOrder: true,
-		collectionId: true,
-	}).extend({ exported: z.literal('reference') }),
-	ExportV17InstanceSchema.omit({ secrets: true }).extend({ exported: z.literal('withoutSecrets') }),
-	ExportV17InstanceSchema.extend({ exported: z.literal('complete') }),
-])
+export const ExportV18InstanceSchema = z
+	.discriminatedUnion('exported', [
+		ExportV17InstanceSchema.pick({
+			moduleId: true,
+			label: true,
+			lastUpgradeIndex: true,
+			moduleVersionId: true,
+			updatePolicy: true,
+			sortOrder: true,
+			collectionId: true,
+		}).extend({ exported: z.literal('reference') }),
+		ExportV17InstanceSchema.omit({ secrets: true }).extend({ exported: z.literal('withoutSecrets') }),
+		ExportV17InstanceSchema.extend({ exported: z.literal('complete') }),
+	])
+	.meta({ id: 'ExportV18Instance' })
 const ExportV18InstancesSchema = z.record(z.string(), ExportV18InstanceSchema)
 
 const ExportV18TriggersSchema = exportV18Section(
@@ -80,7 +90,7 @@ const ExportV18ControlSchema = SomeButtonModelSchema
 export const ExportV18PageContentSchema = ExportV17PageContentSchema.extend({
 	/** The controls of the page, by row then column */
 	controls: z.record(z.number(), z.record(z.number(), ExportV18ControlSchema)).default(() => ({})),
-})
+}).meta({ id: 'ExportV18PageContent' })
 
 const exportV18Base = {
 	version: z.literal(EXPORT_V18),
@@ -153,19 +163,32 @@ type ExportV17PageContent = z.output<typeof ExportV17PageContentSchema>
 type ExportV18PageContent = z.output<typeof ExportV18PageContentSchema>
 type ExportV18Control = z.output<typeof ExportV18ControlSchema>
 
+type WithActions<TSet extends SomeActionSetModel, TAction> = Omit<TSet, 'actions'> & { actions: TAction[] }
+
+/** A v18 step, with actions of any type, as the db upgrade leaves its actions for the control store to check */
+type V18ButtonStep<TAction> = {
+	action_sets: {
+		down: WithActions<PressActionSetModel, TAction>
+		up: WithActions<ReleaseActionSetModel, TAction>
+		rotate_left: WithActions<RotateActionSetModel, TAction> | undefined
+		rotate_right: WithActions<RotateActionSetModel, TAction> | undefined
+		[durationMs: number]: WithActions<DurationActionSetModel, TAction> | undefined
+	}
+	options: ActionStepOptions
+}
+
 /**
- * Move the properties of each action set from the lists on the step options into the set.
- * Also used by the db upgrade, so it tolerates a step missing any of its fields
+ * Move the properties of each action set from the lists on the step options into the set
  */
-export function convertV17ButtonStep(step: ExportV17ButtonStep): NormalButtonSteps[string] {
-	const { runWhileHeld = [], controlEventsDisabledSets = [], ...options } = step.options ?? {}
-	const sets = step.action_sets ?? {}
+export function convertV17ButtonStep<TAction>(step: V17ButtonStep<TAction>): V18ButtonStep<TAction> {
+	const { runWhileHeld, controlEventsDisabledSets, ...options } = step.options
+	const sets = step.action_sets
 
 	const controlEvents = (setId: ControlEventsActionSetId) => !controlEventsDisabledSets.includes(setId)
 
-	const actionSets: ActionSetsModel = {
-		down: { type: 'press', controlEvents: controlEvents('down'), actions: sets.down ?? [] },
-		up: { type: 'release', controlEvents: controlEvents('up'), actions: sets.up ?? [] },
+	const actionSets: V18ButtonStep<TAction>['action_sets'] = {
+		down: { type: 'press', controlEvents: controlEvents('down'), actions: sets.down },
+		up: { type: 'release', controlEvents: controlEvents('up'), actions: sets.up },
 		rotate_left: sets.rotate_left ? { type: 'rotate', actions: sets.rotate_left } : undefined,
 		rotate_right: sets.rotate_right ? { type: 'rotate', actions: sets.rotate_right } : undefined,
 	}
